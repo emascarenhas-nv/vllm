@@ -738,6 +738,29 @@ def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
     )
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (None, False),
+        ([], False),
+        (["--pp-decode-balancing"], True),
+        (["--no-pp-decode-balancing"], False),
+    ],
+    ids=["python", "cli", "cli-on", "cli-off"],
+)
+def test_pp_decode_balancing(args: list[str] | None, expected: bool):
+    """Off by default, both for EngineArgs, as LLM() builds them, and for the
+    CLI."""
+    if args is None:
+        engine_args = EngineArgs(model="facebook/opt-125m")
+    else:
+        parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+        parsed = parser.parse_args(["--model", "facebook/opt-125m", *args])
+        engine_args = EngineArgs.from_cli_args(parsed)
+    config = engine_args.create_engine_config()
+    assert config.scheduler_config.pp_decode_balancing is expected
+
+
 def test_prefix_cache_default():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args([])

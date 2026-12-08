@@ -2284,6 +2284,16 @@ class VllmConfig:
             self.scheduler_config.scheduler_cls = (
                 f"vllm.v1.core.sched.diffusion_scheduler.{scheduler_name}"
             )
+        # Nothing to balance without AsyncScheduler's PP decode microbatching.
+        if self.scheduler_config.pp_decode_balancing and (
+            self.parallel_config.pipeline_parallel_size == 1
+            or not self.scheduler_config.async_scheduling
+            or (current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH)
+        ):
+            logger.warning_once(
+                "--pp-decode-balancing is ignored: it needs pipeline parallelism, "
+                "async scheduling and, on XPU, VLLM_XPU_PP_MICROBATCH=1."
+            )
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled

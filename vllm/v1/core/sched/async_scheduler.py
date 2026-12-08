@@ -4,6 +4,7 @@
 import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.pp_utils import PPDecodeBalancer
 from vllm.v1.core.sched.scheduler import Scheduler
 
 
@@ -14,6 +15,7 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.parallel_config.pipeline_parallel_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        self.pp_decode_balancer = PPDecodeBalancer.create(self, self.decode_stagger)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)

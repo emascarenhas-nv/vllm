@@ -120,6 +120,21 @@ class SchedulerConfig:
     backlog / pp_size, but not below this value, so they fill every stage.
     0 disables."""
 
+    pp_decode_balancing: bool = False
+    """Balance decode microbatches under pipeline parallelism with async
+    scheduling, where a request decodes once every `pipeline_parallel_size`
+    steps, so the decoding requests form that many microbatches, set by the
+    step in which each prefill finished. When enabled, a step decodes at most
+    an even share of the decoding requests, and the rest wait one step to join
+    the next microbatch. Ignored without this decode microbatching: without
+    pipeline parallelism or async scheduling, or on XPU with
+    VLLM_XPU_PP_MICROBATCH=0.
+
+    Helps when a decode step costs more as its batch grows, as with MoE models,
+    where each additional request reads more routed experts. Can hurt when the
+    step cost is flat at small batch sizes, as with dense models at low
+    concurrency, where splitting a microbatch only adds steps."""
+
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
     at the same time, or None for no limit. When the limit is reached, new
@@ -375,6 +390,7 @@ class SchedulerConfig:
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
             "pp_microbatch_min_tokens",
+            "pp_decode_balancing",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
             "enable_chunked_prefill",

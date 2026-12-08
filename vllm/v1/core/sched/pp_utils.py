@@ -68,3 +68,46 @@ class PPMicrobatchCap:
             cdiv(prefill, self.pp_size),
         )
         return min(budget, cap + decode)
+
+
+class PPDecodeBalancer:
+    """Keeps the PP decode microbatches even (`pp_decode_balancing`).
+
+    A request decodes every `decode_stagger` steps, so the decoding requests
+    form that many microbatches, whose sizes otherwise change only as requests
+    join or finish. A step decodes at most an even share of the decoding
+    requests; the rest wait one step and join the next microbatch. Waiting is
+    safe: non-last PP ranks apply a step's sampled tokens `decode_stagger`
+    steps later whether or not the request runs then."""
+
+    def __init__(self, scheduler: "Scheduler", decode_stagger: int):
+        self.scheduler = scheduler
+        self.decode_stagger = decode_stagger
+
+    @classmethod
+    def create(
+        cls, scheduler: "Scheduler", decode_stagger: int
+    ) -> "PPDecodeBalancer | None":
+        """None when disabled or without PP decode microbatching."""
+        if decode_stagger == 1 or not scheduler.scheduler_config.pp_decode_balancing:
+            return None
+        return cls(scheduler, decode_stagger)
+
+    def decode_cap(self) -> int | None:
+        """The most decodes to schedule this step: the even share when more
+        decodes are eligible, else None. Prefill chunks do not count."""
+        scheduler = self.scheduler
+        num_decoding = num_eligible = 0
+        for request in scheduler.running:
+            if request.is_prefill_chunk:
+                continue
+            # A request counts until it finishes, as its last steps are in
+            # flight in its microbatch.
+            num_decoding += 1
+            if (
+                scheduler.current_step >= request.next_decode_eligible_step
+                and not scheduler._needs_no_more_steps(request)
+            ):
+                num_eligible += 1
+        share = cdiv(num_decoding, self.decode_stagger)
+        return share if num_eligible > share else None

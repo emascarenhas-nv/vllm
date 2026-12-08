@@ -56,7 +56,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.pp_utils import PPDecodeBalancer, PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -428,9 +428,6 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
-        # Minimum steps between two decodes of a request: pipeline_parallel_size
-        # under PP decode microbatching (set by AsyncScheduler), else 1.
-        self.decode_stagger = 1
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -469,6 +466,8 @@ class Scheduler(SchedulerInterface):
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
         )
+        # Set by AsyncScheduler, which does PP decode microbatching.
+        self.pp_decode_balancer: PPDecodeBalancer | None = None
         mamba_params = [
             group.manager_config.params
             for group in kv_cache_config.kv_cache_groups
@@ -817,8 +816,9 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
-        # PP decode microbatching: the most decodes this step may schedule.
-        decode_cap = self._balanced_decode_cap()
+        # PP decode balancing: the most decodes this step may schedule.
+        balancer = self.pp_decode_balancer
+        decode_cap = balancer.decode_cap() if balancer is not None else None
         num_decodes = 0
 
         # First, schedule the RUNNING requests.
@@ -846,10 +846,7 @@ class Scheduler(SchedulerInterface):
                 and num_decodes >= decode_cap
                 and not request.is_prefill_chunk
             ):
-                # PP decode microbatching: this step has its share of decodes,
-                # so the request waits for the next step's microbatch. A longer
-                # gap is safe: non-last PP ranks apply a step's sampled tokens
-                # `pp_size` steps later whether or not the request runs then.
+                # PP decode balancing: wait for the next step's microbatch.
                 req_index += 1
                 continue
 
@@ -3676,32 +3673,6 @@ class Scheduler(SchedulerInterface):
             and not self._needs_no_more_steps(r)
             for r in self.running
         )
-
-    def _balanced_decode_cap(self) -> int | None:
-        """PP decode microbatching: the most decodes to schedule this step.
-
-        A request decodes every `decode_stagger` steps, so the decoding
-        requests form that many microbatches, whose sizes otherwise change only
-        as requests join or finish. When more decodes are eligible this step
-        than an even share of all decoding requests, returns that share; the
-        rest move to the next step. Else None.
-        """
-        if self.decode_stagger == 1:
-            return None
-        num_decoding = num_eligible = 0
-        for request in self.running:
-            if request.is_prefill_chunk:
-                continue
-            # A request counts until it finishes, as its last steps are in
-            # flight in its microbatch.
-            num_decoding += 1
-            if (
-                self.current_step >= request.next_decode_eligible_step
-                and not self._needs_no_more_steps(request)
-            ):
-                num_eligible += 1
-        share = cdiv(num_decoding, self.decode_stagger)
-        return share if num_eligible > share else None
 
     def should_schedule(self) -> bool:
         return self._idle_step is None and self.has_requests()
