@@ -48,6 +48,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -3752,6 +3753,186 @@ def test_finished_eager_store_recovers_nulled_window_tail() -> None:
     hit_tokens, is_async = sched.get_num_new_matched_tokens(req2, num_computed_tokens=0)
     assert hit_tokens == num_blocks * BLOCK_SIZE
     assert is_async is True
+
+
+@pytest.mark.parametrize(
+    "window_manager, sliding_window",
+    [
+        (SlidingWindowManager, 2 * BLOCK_SIZE),
+        (DFlashSlidingWindowManager, BLOCK_SIZE + 1),
+    ],
+)
+def test_eager_store_skips_window_slots_freed_after_recording(
+    window_manager: type[SlidingWindowManager], sliding_window: int
+) -> None:
+    """A window group frees slots whose block ids the connector already
+    recorded, and the same schedule() hands those blocks out again, here as
+    the request's next full-attention blocks. The store must not copy them for
+    the freed slots: only the confirmed full-attention blocks are stored."""
+    num_blocks = 64
+    config = _make_vllm_config()
+    config.scheduler_config.async_scheduling = False
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": num_blocks}
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    groups = [
+        make_kv_cache_group(["full"], spec),
+        make_kv_cache_group(
+            ["window"],
+            spec,
+            window_manager,
+            window_manager.config(sliding_window=sliding_window),
+        ),
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * num_blocks,
+                layers=list(group.layer_names),
+                layer_stride=spec.page_size_bytes * num_blocks,
+                block_stride=spec.page_size_bytes,
+            )
+            for group in groups
+        ],
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=0,
+    )
+    engine = create_scheduler(
+        config, num_blocks=num_blocks, kv_cache_config=kv_cache_config
+    )
+    request = Request(
+        "req-window",
+        list(range(10 * BLOCK_SIZE)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+    )
+    engine.add_request(request)
+
+    # First prefill chunk: four blocks per group, none confirmed yet.
+    output = engine.schedule()
+    _, recorded_window_ids = engine.kv_cache_manager.get_block_ids(request.request_id)
+    engine.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            sampled_token_ids=[[]],
+            kv_connector_output=KVConnectorOutput(),
+        ),
+    )
+
+    # The next chunk frees the oldest window slots and reuses their blocks.
+    output = engine.schedule()
+    full_ids, _ = engine.kv_cache_manager.get_block_ids(request.request_id)
+    assert set(recorded_window_ids) & set(full_ids[4:])
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, SimpleCPUOffloadMetadata)
+    assert sorted(meta.store_gpu_blocks) == sorted(full_ids[:4])
+
+
+def test_store_completion_skips_keys_changed_in_flight() -> None:
+    """A copy is registered under the keys its block held both when the copy
+    was issued and when it completed. Keys moved off a state block (the owner
+    writes on) or replaced by a longer page key may not describe the copied
+    bytes, and a block left with none must not assert."""
+    hash_block_size = BLOCK_SIZE
+    attention_block_size = 4 * BLOCK_SIZE
+    dcp_world_size = 2
+    scheduler_block_size = attention_block_size * dcp_world_size
+    prompt_tokens = 5 * hash_block_size
+    fix = _make_hybrid_attention_mamba_scheduler(
+        num_cpu_blocks=32,
+        num_gpu_blocks=32,
+        attention_block_size=attention_block_size,
+        block_size=hash_block_size,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        dcp_world_size=dcp_world_size,
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+
+    producer = _make_cp_request(num_blocks=5, virtual_block_size=hash_block_size)
+    (page,) = gpu_pool.get_new_blocks(1)
+    gpu_pool.cache_partial_block(
+        request=producer,
+        block=page,
+        num_tokens=prompt_tokens,
+        kv_cache_group_id=0,
+        block_size=scheduler_block_size,
+    )
+    states = gpu_pool.get_new_blocks(5)
+    gpu_pool.cache_full_blocks(
+        request=producer,
+        blocks=states,
+        num_cached_blocks=0,
+        num_full_blocks=5,
+        kv_cache_group_id=1,
+        block_size=hash_block_size,
+    )
+    blocks = KVCacheBlocks(blocks=([page], states))
+    sched.update_state_after_alloc(producer, blocks, num_external_tokens=0)
+
+    # The boundary state and the prompt-tail page are copied in flight.
+    output = make_scheduler_output(
+        {producer.request_id: prompt_tokens},
+        new_reqs={producer.request_id: blocks.get_block_ids()},
+    )
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids=lambda _: (),
+        boundary_state_offloads={
+            producer.request_id: [(1, states[4].block_id, prompt_tokens)]
+        },
+    )
+    state_meta = sched.build_connector_meta(output)
+    assert state_meta.store_gpu_blocks == [states[4].block_id]
+    producer.num_computed_tokens = prompt_tokens
+    sched.request_finished_all_groups(producer, blocks.get_block_ids())
+    page_meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert page_meta.store_gpu_blocks == [page.block_id]
+    state_key, page_key = states[4].block_hash, page.block_hash
+
+    # Copy-on-write moves the state's key to a copy before its store completes.
+    (cow,) = gpu_pool.get_new_blocks(1)
+    gpu_pool.move_block_hashes(states[4], cow)
+    # Decode past the page end promotes the page to its full key.
+    assert producer.prompt_token_ids is not None
+    longer = Request(
+        request_id="req-longer",
+        prompt_token_ids=producer.prompt_token_ids[:prompt_tokens]
+        + list(range(scheduler_block_size - prompt_tokens)),
+        sampling_params=producer.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=producer._block_hasher,
+    )
+    gpu_pool.cache_full_blocks(
+        request=longer,
+        blocks=[page],
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        kv_cache_group_id=0,
+        block_size=scheduler_block_size,
+    )
+    assert page.block_hash not in (None, page_key)
+
+    simulate_store_completion(sched, state_meta.store_event)
+    simulate_store_completion(sched, page_meta.store_event)
+
+    # Neither copy is registered; both CPU blocks are freed uncached.
+    cached = sched.cpu_block_pool.cached_block_hash_to_block
+    for key in (state_key, page_key, page.block_hash):
+        assert cached.get_one_block(key) is None
+    for cpu_block_id in (*state_meta.store_cpu_blocks, *page_meta.store_cpu_blocks):
+        assert sched.cpu_block_pool.blocks[cpu_block_id].block_hash is None
+    assert states[4].ref_cnt == page.ref_cnt == 1
 
 
 QSA_RING_BLOCK_SIZE = 4

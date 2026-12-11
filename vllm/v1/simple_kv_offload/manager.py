@@ -36,7 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
     to_event_extra_keys,
 )
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
@@ -87,6 +87,8 @@ class TransferMeta:
     gpu_block_ids: list[int]
     cpu_block_ids: list[int]
     block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
+    # Stores only: each GPU block's prefix-cache keys when the copy was issued.
+    issued_keys: list[tuple[BlockHashWithGroupId, ...]] | None = None
 
 
 @dataclass(slots=True)
@@ -577,7 +579,10 @@ class SimpleCPUOffloadScheduler:
             store_event = self._store_event_counter
             self._store_event_counter += 1
             self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta
+                store_gpu,
+                store_cpu,
+                store_meta,
+                [self._block_keys(bid) for bid in store_gpu],
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -813,7 +818,9 @@ class SimpleCPUOffloadScheduler:
                 continue
 
             gpu_block_ids, advanced_per_group, block_meta = (
-                self._select_eager_blocks_to_store(state, block_ids_by_group)
+                self._select_eager_blocks_to_store(
+                    state, block_ids_by_group, block_state
+                )
             )
 
             # Batch allocate the CPU destinations.
@@ -870,6 +877,7 @@ class SimpleCPUOffloadScheduler:
         self,
         state: StoreRequestState,
         block_ids_by_group: tuple[list[int], ...],
+        block_state: KVConnectorBlockState | None = None,
     ) -> tuple[
         list[int],
         list[int],
@@ -890,6 +898,7 @@ class SimpleCPUOffloadScheduler:
             len(request.block_hashes) * self.hash_block_size,
         )
         num_free = self.cpu_block_pool.get_num_free_blocks()
+        live_block_ids: tuple[list[int], ...] | None = None
 
         for g, group_gpu_ids in enumerate(block_ids_by_group):
             if g not in self.prefix_cacheable_group_ids:
@@ -912,6 +921,22 @@ class SimpleCPUOffloadScheduler:
             start = state.num_stored_blocks[g]
             for i, gpu_block_id in enumerate(group_gpu_ids[start:ready], start=start):
                 gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
+                if (
+                    gpu_block.block_hash is not None
+                    and gpu_block.block_hash
+                    != make_block_hash_with_group_id(resolved_hashes[i], g)
+                ):
+                    # Keyed for other tokens: the slot may have been freed after
+                    # it was recorded and its block reused. Trust the live table.
+                    if live_block_ids is None:
+                        live_block_ids = (
+                            block_state.get_block_ids(request.request_id)
+                            if block_state is not None
+                            else None
+                        ) or ()
+                    live = live_block_ids[g] if g < len(live_block_ids) else ()
+                    if i >= len(live) or live[i] != gpu_block_id:
+                        gpu_block = self._gpu_block_pool.null_block
                 if gpu_block.is_null:
                     # Sliding-window groups null pages that left the window
                     # before the connector sees the block table, but the
@@ -1108,6 +1133,7 @@ class SimpleCPUOffloadScheduler:
             transfer.gpu_block_ids,
             transfer.cpu_block_ids,
             transfer.block_meta,
+            transfer.issued_keys,
         )
         logger.debug(
             "Store event %d completed: cached %d blocks to CPU",
@@ -1130,30 +1156,51 @@ class SimpleCPUOffloadScheduler:
                     self._requeue_cpu_prefix(state.request)
                     self._cleanup_store_request(req_id)
 
+    def _block_keys(self, gpu_block_id: int) -> tuple[BlockHashWithGroupId, ...]:
+        """The GPU block's prefix-cache keys, primary first."""
+        assert self._gpu_block_pool is not None
+        block = self._gpu_block_pool.blocks[gpu_block_id]
+        if block.block_hash is None:
+            return ()
+        by_block = self._gpu_block_pool.cached_block_hashes_by_block
+        return (block.block_hash, *by_block.get(gpu_block_id, ()))
+
     def _process_store_completion(
         self,
         gpu_block_ids: list[int],
         cpu_block_ids: list[int],
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None,
+        issued_keys: list[tuple[BlockHashWithGroupId, ...]] | None = None,
     ) -> None:
-        """Register copied blocks in the CPU prefix cache and release refs."""
+        """Register copied blocks in the CPU prefix cache and release refs.
+
+        With `issued_keys`, a CPU block gets only the keys its GPU block held
+        both when the copy was issued and now; one left with none is freed
+        uncached.
+        """
         assert len(cpu_block_ids) == len(gpu_block_ids)
         assert block_meta is None or len(block_meta) == len(gpu_block_ids)
+        assert issued_keys is None or len(issued_keys) == len(gpu_block_ids)
 
         cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in cpu_block_ids]
 
         assert self._gpu_block_pool is not None
         for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
             gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
-            primary_hash = gpu_block.block_hash
-            assert primary_hash is not None
+            keys = self._block_keys(gpu_block_id)
+            if issued_keys is not None:
+                # A key gained or lost during the copy need not match its bytes.
+                held = set(keys)
+                keys = tuple(key for key in issued_keys[i] if key in held)
+            if not keys:
+                continue
+            primary_hash, *secondary_hashes = keys
             self.cpu_block_pool._insert_block_hash(
                 primary_hash,
                 cpu_block,
-                num_tokens=gpu_block.block_hash_num_tokens,
-            )
-            secondary_hashes = self._gpu_block_pool.cached_block_hashes_by_block.get(
-                gpu_block_id, ()
+                num_tokens=gpu_block.block_hash_num_tokens
+                if primary_hash == gpu_block.block_hash
+                else None,
             )
             for block_hash in secondary_hashes:
                 self.cpu_block_pool._insert_block_hash(
